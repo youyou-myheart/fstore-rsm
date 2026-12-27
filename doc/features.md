@@ -43,3 +43,11 @@
 - **流式 `BlobReader` & Chunk 列表 LRU 缓存**：新增 `storage.OpenBlobReader`（实现 `io.Reader` / `io.ReaderAt` / `io.Seeker` 并按 4 MiB 安全分片），`FStoreBackend` 对已 Finalized 不可变 Blob 缓存 `ListBlobChunks`。
 - **FHA 后台日志压缩**：`FHAAuthority` 支持 `AutoCheckpointInterval` 定期压缩 Paxos 日志。
 - **共享基础库**：新增泛型 O(1) 计数+字节预算 `pkg/lru` 与共享 HTTP 中间件 `pkg/httpx`（W3C `traceparent`/`X-Trace-ID` 透传、Bearer/API-Key 鉴权、按租户 Token-Bucket 限流、Prometheus HTTP 延迟直方图、TLS 与优雅关停）。
+
+
+---
+
+## v0.3.0 集群热备与监控特性
+
+- **连续热备追赶器（`StandbyRunner` + 秒级 `Promote`）**：新增 `pkg/rsm/standby.go`，在同 Head WAL 段上通过 `ReadBlobRange` 仅拉取增量尾字节追赶状态机（O(delta bytes)），并在主节点故障时一键 `Promote` 切换为主节点。
+- **原生 Prometheus 指标导出**：新增 `Engine.WritePrometheusMetrics(w)`，按 `domain` 标签输出提交批次数、应用指令数、去重命中、段轮转、Checkpoint、孤儿回收、已应用 LSN 与当前 Term。
