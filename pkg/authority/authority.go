@@ -17,18 +17,25 @@ var (
 	ErrStaleTerm = errors.New("authority: stale fencing term")
 )
 
+// BlobRef identifies a physical FStore Blob pending asynchronous GC deletion.
+type BlobRef struct {
+	Tier  string `json:"tier"`
+	SeqID uint64 `json:"seq_id"`
+}
+
 // RootRecord is the durable root pointer describing the active writer and head WAL Blob
 // for a single RSM domain (e.g., an FStream partition or FTSDB shard).
 type RootRecord struct {
-	Domain       string `json:"domain"`
-	OwnerID      string `json:"owner_id"`
-	Address      string `json:"address"`
-	Term         uint64 `json:"term"`
-	HeadBlobID   uint64 `json:"head_blob_id"`
-	SnapshotBlob uint64 `json:"snapshot_blob_id,omitempty"`
-	SnapshotTier string `json:"snapshot_tier,omitempty"`
-	SnapshotLSN  uint64 `json:"snapshot_lsn,omitempty"`
-	UpdatedMS    int64  `json:"updated_ms"`
+	Domain         string    `json:"domain"`
+	OwnerID        string    `json:"owner_id"`
+	Address        string    `json:"address"`
+	Term           uint64    `json:"term"`
+	HeadBlobID     uint64    `json:"head_blob_id"`
+	SnapshotBlob   uint64    `json:"snapshot_blob_id,omitempty"`
+	SnapshotTier   string    `json:"snapshot_tier,omitempty"`
+	SnapshotLSN    uint64    `json:"snapshot_lsn,omitempty"`
+	PendingDeletes []BlobRef `json:"pending_deletes,omitempty"`
+	UpdatedMS      int64     `json:"updated_ms"`
 }
 
 // Status reports current leadership & read-lease health.
@@ -60,6 +67,7 @@ type KVAuthority struct {
 	ownerID   string
 	address   string
 	leaseTTL  time.Duration
+	onLost    func()
 	reqSeq    atomic.Uint64
 
 	mu           sync.RWMutex
@@ -73,12 +81,13 @@ type KVAuthority struct {
 }
 
 type KVOptions struct {
-	Backend  storage.Backend
-	Route    string
-	Domain   string
-	OwnerID  string
-	Address  string
-	LeaseTTL time.Duration
+	Backend          storage.Backend
+	Route            string
+	Domain           string
+	OwnerID          string
+	Address          string
+	LeaseTTL         time.Duration
+	OnLeadershipLost func()
 }
 
 func NewKV(o KVOptions) *KVAuthority {
@@ -95,6 +104,7 @@ func NewKV(o KVOptions) *KVAuthority {
 		ownerID:  o.OwnerID,
 		address:  o.Address,
 		leaseTTL: o.LeaseTTL,
+		onLost:   o.OnLeadershipLost,
 	}
 }
 
@@ -227,11 +237,18 @@ func (a *KVAuthority) keepAliveLoop(stop <-chan struct{}, l storage.Lease) {
 			cancel()
 			if err != nil {
 				a.leaseUntilNS.Store(0)
+				lost := false
 				a.mu.Lock()
 				if a.lease != nil && a.lease.ID == cur.ID {
+					if a.leader {
+						lost = true
+					}
 					a.leader = false
 				}
 				a.mu.Unlock()
+				if lost && a.onLost != nil {
+					go a.onLost()
+				}
 				return
 			}
 			cur = updated

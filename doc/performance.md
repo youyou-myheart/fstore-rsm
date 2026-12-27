@@ -30,3 +30,16 @@
 ## 四、真实 9 节点 FStore 集群验收基线
 - **拓扑**：5 `chunk_server` + 3 `fmeta` + 1 `fmaster`（Hot + Cold 双 Pool，ext4 真实 `fdatasync`/`O_TMPFILE`）。
 - **`KVAuthority` + Cold Checkpoint + 崩溃切主（25 ops）** + **5 副本原生 `FHAAuthority` 建组/选主/Checkpoint/切主恢复（10 ops）**：端到端全流程合计仅 **1.34 秒** 全部通过。
+
+
+---
+
+## v2 实测结果与新增验证（Apple M1, Go 1.24.4）
+
+| 基准项 | v2 实测 | 内存/分配 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `BenchmarkWALEncodeDecode-8` | `7,005 ns/op` | `22,272 B / 67 allocs` | 零拷贝载荷切片 |
+| `BenchmarkEngineSubmitParallel-8` | `2,307 ns/op` | `1,702 B / 20 allocs` | 并发 Group Commit + 环形去重 |
+| `BenchmarkEngineReadVerified-8` | `132.6 ns/op` | `0 B / 0 allocs` | 本地租约窗口 0 KeepAlive RPC |
+| `TestNonBlockingAsyncCheckpointWithConcurrentWrites` | **PASS** | — | 80ms 慢上传期间并发写 `<50ms` 无停顿，崩后零丢失 |
+| `TestDurableDedupAcrossCheckpointAndRestart` | **PASS** | — | 跨 Checkpoint + 重启后 `requestID` 幂等保持 |

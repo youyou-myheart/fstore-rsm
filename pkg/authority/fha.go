@@ -15,17 +15,19 @@ import (
 
 // FHAOptions configures an FStore native 5-voter Paxos FHA authority.
 type FHAOptions struct {
-	Master       string
-	ShardID      uint32
-	Provision    bool
-	Bootstrap    bool
-	Group        string
-	NodeID       string
-	Address      string
-	Voters       [5]string
-	AutoElection bool
-	RPCTimeout   time.Duration
-	Pool         *fha.WorkerPool
+	Master                 string
+	ShardID                uint32
+	Provision              bool
+	Bootstrap              bool
+	Group                  string
+	NodeID                 string
+	Address                string
+	Voters                 [5]string
+	AutoElection           bool
+	AutoCheckpointInterval time.Duration // optional periodic FHA Paxos log compaction
+	RPCTimeout             time.Duration
+	Pool                   *fha.WorkerPool
+	OnLeadershipLost       func()
 }
 
 type fhaDirFSM struct {
@@ -87,6 +89,9 @@ type FHAAuthority struct {
 	fsm     *fhaDirFSM
 	nodeID  string
 	address string
+	onLost  func()
+	stopCh  chan struct{}
+	wg      sync.WaitGroup
 
 	mu   sync.RWMutex
 	term fha.Term
@@ -114,12 +119,33 @@ func NewFHA(ctx context.Context, o FHAOptions) (*FHAAuthority, error) {
 			return nil, fmt.Errorf("fha bootstrap: %w", err)
 		}
 	}
-	return &FHAAuthority{
+	a := &FHAAuthority{
 		group:   g,
 		fsm:     fsm,
 		nodeID:  o.NodeID,
 		address: o.Address,
-	}, nil
+		onLost:  o.OnLeadershipLost,
+		stopCh:  make(chan struct{}),
+	}
+	if o.AutoCheckpointInterval > 0 {
+		a.wg.Add(1)
+		go func(interval time.Duration) {
+			defer a.wg.Done()
+			t := time.NewTicker(interval)
+			defer t.Stop()
+			for {
+				select {
+				case <-a.stopCh:
+					return
+				case <-t.C:
+					cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					_ = a.group.Checkpoint(cctx)
+					cancel()
+				}
+			}
+		}(o.AutoCheckpointInterval)
+	}
+	return a, nil
 }
 
 func packFHATerm(t fha.Term) uint64 {
@@ -226,5 +252,11 @@ func (a *FHAAuthority) Checkpoint(ctx context.Context) error {
 }
 
 func (a *FHAAuthority) Close() error {
+	select {
+	case <-a.stopCh:
+	default:
+		close(a.stopCh)
+	}
+	a.wg.Wait()
 	return a.group.Close()
 }

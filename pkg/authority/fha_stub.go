@@ -10,16 +10,18 @@ import (
 )
 
 type FHAOptions struct {
-	Master       string
-	ShardID      uint32
-	Provision    bool
-	Bootstrap    bool
-	Group        string
-	NodeID       string
-	Address      string
-	Voters       [5]string
-	AutoElection bool
-	RPCTimeout   time.Duration
+	Master                 string
+	ShardID                uint32
+	Provision              bool
+	Bootstrap              bool
+	Group                  string
+	NodeID                 string
+	Address                string
+	Voters                 [5]string
+	AutoElection           bool
+	AutoCheckpointInterval time.Duration
+	RPCTimeout             time.Duration
+	OnLeadershipLost       func()
 }
 
 func NewFHA(_ context.Context, _ FHAOptions) (Authority, error) {

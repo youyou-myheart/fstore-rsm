@@ -30,3 +30,16 @@
 - **写线性一致**：`Submit` 仅在 `BlobWriter.Append` 确认持久化并 `Apply` 完成后返回。
 - **读线性一致**：`Engine.Read` 执行读前/读后双租约与任期复核（`VerifyLease(term)`），任期变化立即拒绝发布陈旧结果。
 - **单域原子性**：每个 `rsm.Engine` 内部严格串行 `Apply`，跨 Domain 不提供 2PC 全局事务。
+
+
+---
+
+## v2 生产化增强特性（2026-12）
+
+- **非阻塞异步 Checkpoint（无 STW 写停顿）**：`Checkpoint()` 采用四阶段协议（短暂持锁抓快照 -> 锁外编码并上传 Hot/Cold EC Blob -> 短暂持锁原子切 `HeadBlobID` 并写入 `PendingDeletes` -> 锁外物理删除旧 Blob）；自动 Checkpoint 由独立后台 goroutine 异步触发，并发 `Submit`/`Read` 全程零阻塞。
+- **崩溃安全孤儿 Blob GC**：`RootRecord.PendingDeletes` 记录待清理的旧 WAL / Snapshot Blob；即使旧主在 `PublishRoot` 后、`DeleteBlob` 前宕机，新主恢复时自动清理孤儿 Blob（`Stats().OrphansReclaimed`）。
+- **持久化去重环（`RSM1` Snapshot Envelope + Ring Buffer）**：将去重表从头删切片改为 O(1) 环形缓冲区，并将近期 `requestID` 去重记录封装进 `RSM1` 快照信封（向下兼容旧裸快照），确保跨 Checkpoint 与重启后幂等语义不失效。
+- **Fencing 快速降级回调与 Warm Standby**：`writer.Append` 遇到被封禁错误自动触发 `StepDown` 与 `OnRoleChange(isLeader, term, leaderAddr)` 回调；提供 `LeaderInfo()` 支持上层返回 HTTP `307 Temporary Redirect`，提供 `CatchUpStandby()` 支持热备节点预回放。
+- **流式 `BlobReader` & Chunk 列表 LRU 缓存**：新增 `storage.OpenBlobReader`（实现 `io.Reader` / `io.ReaderAt` / `io.Seeker` 并按 4 MiB 安全分片），`FStoreBackend` 对已 Finalized 不可变 Blob 缓存 `ListBlobChunks`。
+- **FHA 后台日志压缩**：`FHAAuthority` 支持 `AutoCheckpointInterval` 定期压缩 Paxos 日志。
+- **共享基础库**：新增泛型 O(1) 计数+字节预算 `pkg/lru` 与共享 HTTP 中间件 `pkg/httpx`（W3C `traceparent`/`X-Trace-ID` 透传、Bearer/API-Key 鉴权、按租户 Token-Bucket 限流、Prometheus HTTP 延迟直方图、TLS 与优雅关停）。

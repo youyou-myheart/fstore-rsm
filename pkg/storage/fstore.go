@@ -8,7 +8,13 @@ import (
 	"time"
 
 	fsdk "github.com/youyou-myheart/FStore/bindings/go"
+	"github.com/youyou-myheart/fstore-rsm/pkg/lru"
 )
+
+type chunkCacheKey struct {
+	tier  Tier
+	seqID uint64
+}
 
 // FStoreOptions configures a real Linux FStore client connection (with optional Cold/EC pool).
 type FStoreOptions struct {
@@ -21,8 +27,9 @@ type FStoreOptions struct {
 }
 
 type FStoreBackend struct {
-	hot  *fsdk.Client
-	cold *fsdk.Client
+	hot        *fsdk.Client
+	cold       *fsdk.Client
+	chunkCache *lru.Cache[chunkCacheKey, []ChunkMeta]
 }
 
 func OpenFStore(o FStoreOptions) (*FStoreBackend, error) {
@@ -62,7 +69,11 @@ func OpenFStore(o FStoreOptions) (*FStoreBackend, error) {
 			return nil, err
 		}
 	}
-	return &FStoreBackend{hot: hot, cold: cold}, nil
+	return &FStoreBackend{
+		hot:        hot,
+		cold:       cold,
+		chunkCache: lru.New[chunkCacheKey, []ChunkMeta](4096, 0),
+	}, nil
 }
 
 func (b *FStoreBackend) clientFor(tier Tier) (*fsdk.Client, Tier, error) {
@@ -261,6 +272,7 @@ func (b *FStoreBackend) FinalizeBlob(ctx context.Context, tier Tier, seqID uint6
 	if err != nil {
 		return BlobSummary{}, err
 	}
+	b.chunkCache.Delete(chunkCacheKey{tier: t, seqID: seqID})
 	return BlobSummary{
 		SeqID:         seqID,
 		LogicalLength: res.Length,
@@ -270,18 +282,23 @@ func (b *FStoreBackend) FinalizeBlob(ctx context.Context, tier Tier, seqID uint6
 }
 
 func (b *FStoreBackend) DeleteBlob(ctx context.Context, tier Tier, seqID uint64) error {
-	c, _, err := b.clientFor(tier)
+	c, t, err := b.clientFor(tier)
 	if err != nil {
 		return err
 	}
+	b.chunkCache.Delete(chunkCacheKey{tier: t, seqID: seqID})
 	_, err = c.DeleteBlob(ctx, seqID)
 	return err
 }
 
 func (b *FStoreBackend) ListBlobChunks(ctx context.Context, tier Tier, seqID uint64) ([]ChunkMeta, error) {
-	c, _, err := b.clientFor(tier)
+	c, t, err := b.clientFor(tier)
 	if err != nil {
 		return nil, err
+	}
+	ck := chunkCacheKey{tier: t, seqID: seqID}
+	if cached, ok := b.chunkCache.Get(ck); ok {
+		return cached, nil
 	}
 	rows, err := c.ListBlobChunks(ctx, seqID)
 	if err != nil {
@@ -290,6 +307,9 @@ func (b *FStoreBackend) ListBlobChunks(ctx context.Context, tier Tier, seqID uin
 	out := make([]ChunkMeta, len(rows))
 	for i, r := range rows {
 		out[i] = ChunkMeta{ID: r.Key, Length: r.Length}
+	}
+	if len(out) > 0 {
+		b.chunkCache.Put(ck, out, int64(len(out)*48))
 	}
 	return out, nil
 }
