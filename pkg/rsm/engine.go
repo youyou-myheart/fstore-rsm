@@ -33,10 +33,21 @@ type Options struct {
 	StateMachine    StateMachine
 	MaxBatchOps     int
 	MaxBatchBytes   int
-	BatchLinger     time.Duration
+	BatchLinger     time.Duration // 0 = greedy zero-linger coalescing (best latency + concurrent batching)
 	SegmentMaxBytes uint64
 	CheckpointOps   uint64 // auto-checkpoint after N commands (0 = manual only)
 	ColdCheckpoints bool   // store checkpoints in Cold/EC pool when available
+	MaxDedupEntries int    // bounded dedup cache size (default 65536)
+}
+
+// EngineStats exposes runtime throughput and durability counters.
+type EngineStats struct {
+	BatchesCommitted uint64
+	CommandsApplied  uint64
+	DedupHits        uint64
+	Rollovers        uint64
+	Checkpoints      uint64
+	BytesAppended    uint64
 }
 
 type submitResult struct {
@@ -73,12 +84,20 @@ type Engine struct {
 	snapshotTier    storage.Tier
 	snapshotLSN     uint64
 	dedup           map[string]dedupEntry
+	dedupOrder      []string
 	closed          bool
 
 	submitCh chan *pendingOp
 	stopCh   chan struct{}
 	wg       sync.WaitGroup
 	blobSeq  atomic.Uint64
+
+	batchesCommitted atomic.Uint64
+	commandsApplied  atomic.Uint64
+	dedupHits        atomic.Uint64
+	rollovers        atomic.Uint64
+	checkpoints      atomic.Uint64
+	bytesAppended    atomic.Uint64
 }
 
 // Open recovers state from the Authority root (if present), campaigns for leadership,
@@ -93,11 +112,11 @@ func Open(ctx context.Context, o Options) (*Engine, error) {
 	if o.MaxBatchBytes <= 0 {
 		o.MaxBatchBytes = 4 << 20
 	}
-	if o.BatchLinger <= 0 {
-		o.BatchLinger = 2 * time.Millisecond
-	}
 	if o.SegmentMaxBytes == 0 {
 		o.SegmentMaxBytes = 32 << 20
+	}
+	if o.MaxDedupEntries <= 0 {
+		o.MaxDedupEntries = 65536
 	}
 
 	e := &Engine{
@@ -287,6 +306,7 @@ func (e *Engine) Submit(ctx context.Context, requestID string, payload []byte) (
 	if requestID != "" {
 		if prev, ok := e.dedup[requestID]; ok {
 			e.mu.RUnlock()
+			e.dedupHits.Add(1)
 			return prev.lsn, append([]byte(nil), prev.reply...), nil
 		}
 	}
@@ -338,30 +358,60 @@ func (e *Engine) Read(ctx context.Context, fn func() error) error {
 	return e.opts.Authority.VerifyLease(ctx, term)
 }
 
+func (e *Engine) recordDedupLocked(reqID string, entry dedupEntry) {
+	if reqID == "" {
+		return
+	}
+	if _, exists := e.dedup[reqID]; !exists {
+		e.dedupOrder = append(e.dedupOrder, reqID)
+	}
+	e.dedup[reqID] = entry
+	if len(e.dedupOrder) > e.opts.MaxDedupEntries {
+		evict := e.dedupOrder[0]
+		e.dedupOrder = e.dedupOrder[1:]
+		delete(e.dedup, evict)
+	}
+}
+
 func (e *Engine) commitLoop() {
 	defer e.wg.Done()
+	batch := make([]*pendingOp, 0, e.opts.MaxBatchOps)
 	for {
 		select {
 		case <-e.stopCh:
 			e.drainPending(ErrClosed)
 			return
 		case first := <-e.submitCh:
-			batch := []*pendingOp{first}
+			batch = append(batch[:0], first)
 			batchBytes := len(first.payload)
-			timer := time.NewTimer(e.opts.BatchLinger)
-		collect:
+			// Greedy non-blocking drain first (zero timer allocation under burst load).
+		greedy:
 			for len(batch) < e.opts.MaxBatchOps && batchBytes < e.opts.MaxBatchBytes {
 				select {
 				case next := <-e.submitCh:
 					batch = append(batch, next)
 					batchBytes += len(next.payload)
-				case <-timer.C:
-					break collect
-				case <-e.stopCh:
-					break collect
+				default:
+					break greedy
 				}
 			}
-			timer.Stop()
+			// Optional linger only if explicitly configured and batch is still small.
+			if e.opts.BatchLinger > 0 && len(batch) < e.opts.MaxBatchOps && batchBytes < e.opts.MaxBatchBytes {
+				timer := time.NewTimer(e.opts.BatchLinger)
+			linger:
+				for len(batch) < e.opts.MaxBatchOps && batchBytes < e.opts.MaxBatchBytes {
+					select {
+					case next := <-e.submitCh:
+						batch = append(batch, next)
+						batchBytes += len(next.payload)
+					case <-timer.C:
+						break linger
+					case <-e.stopCh:
+						break linger
+					}
+				}
+				timer.Stop()
+			}
 			e.processBatch(batch)
 		}
 	}
@@ -473,6 +523,8 @@ func (e *Engine) processBatch(batch []*pendingOp) {
 		return
 	}
 	e.activeBytes = length
+	e.batchesCommitted.Add(1)
+	e.bytesAppended.Add(uint64(len(encoded)))
 
 	results := make([]submitResult, len(toCommit))
 	for i, item := range toCommit {
@@ -481,8 +533,9 @@ func (e *Engine) processBatch(batch []*pendingOp) {
 		if applyErr == nil {
 			e.appliedLSN = item.lsn
 			e.opsSinceCkpt++
+			e.commandsApplied.Add(1)
 			if item.op.requestID != "" {
-				e.dedup[item.op.requestID] = dedupEntry{lsn: item.lsn, reply: append([]byte(nil), reply...)}
+				e.recordDedupLocked(item.op.requestID, dedupEntry{lsn: item.lsn, reply: append([]byte(nil), reply...)})
 			}
 		}
 		item.op.done <- results[i]
@@ -532,6 +585,7 @@ func (e *Engine) rolloverLocked(ctx context.Context) error {
 	}
 	e.writer = newW
 	e.activeBlobs = append(e.activeBlobs, newW.SeqID())
+	e.rollovers.Add(1)
 	return nil
 }
 
@@ -607,7 +661,20 @@ func (e *Engine) checkpointLocked(ctx context.Context) (uint64, error) {
 		}
 		_ = e.opts.Backend.DeleteBlob(ctx, oldSnapTier, oldSnap)
 	}
+	e.checkpoints.Add(1)
 	return snapSeq, nil
+}
+
+// Stats returns a snapshot of engine throughput and durability counters.
+func (e *Engine) Stats() EngineStats {
+	return EngineStats{
+		BatchesCommitted: e.batchesCommitted.Load(),
+		CommandsApplied:  e.commandsApplied.Load(),
+		DedupHits:        e.dedupHits.Load(),
+		Rollovers:        e.rollovers.Load(),
+		Checkpoints:      e.checkpoints.Load(),
+		BytesAppended:    e.bytesAppended.Load(),
+	}
 }
 
 // TierBlobToCold copies a finalized Hot Blob into the Cold/EC pool and returns the new cold SeqID.

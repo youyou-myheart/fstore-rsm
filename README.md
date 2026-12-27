@@ -1,27 +1,24 @@
 # `fstore-rsm` — Reusable Replicated State Machine, Group-Commit WAL & Tiering SDK for FStore
 
-`fstore-rsm` 将 [`FStore`](https://github.com/youyou-myheart/FStore) 与 [`vecdb`](https://github.com/youyou-myheart/vecdb) 中经过真实集群验证的存算分离持久化模式抽离为**通用、零外部依赖的 Go 框架库**，供上层分布式系统（如 `FStream`、`FTSDB` 或任意有状态微服务）直接复用。
+`fstore-rsm` 将 [`FStore`](https://github.com/youyou-myheart/FStore)（分布式强一致 KV `FMeta` + 高吞吐 Append-Only Blob `FServer` + 原生 5 副本 Paxos `FHA` + RS EC Space）的存算分离持久化与选主范式抽离为**零外部依赖的通用 Go 状态机底座**，直接支撑 [`fstream`](https://github.com/youyou-myheart/fstream)、[`ftsdb`](https://github.com/youyou-myheart/ftsdb) 与 [`fstore-bridge`](https://github.com/youyou-myheart/fstore-bridge)。
 
-## 核心能力
+## 文档目录（`doc/`）
 
-- **双后端存储抽象 (`pkg/storage`)**：
-  - 完整封装 FStore `FMeta` 路由组 KV（`Get`/`Put`/`Delete`/`WriteBatch`/`ConditionalWrite` CAS/`Scan`/`Watch`/`Lease`）与 `FServer` 分段 `BlobWriter`（`CreateBlob`/`Append`/`Close`/`FinalizeBlob`/`ListBlobChunks`/`ReadChunk`/`DeleteBlob`）。
-  - 支持 **Hot (3-Replica) + Cold (RS EC Space)** 双存储池热冷分层迁移 (`TierBlobToCold`)。
-  - `-tags=fstore` 对接真实 Linux FStore (`libfstore_c.so`)；默认纯 Go 内存后端开箱即用，支持跨平台 `-race` 测试。
-- **紧凑二进制 WAL 帧协议 (`pkg/wal`)**：
-  - 零反射 `RSM2` 二进制格式 + Castagnoli CRC32C 校验；支持安全截断崩溃尾部未写完帧并严格拦截完整帧静默损坏。
-- **可插拔主节点选举与根目录 (`pkg/authority`)**：
-  - `KVAuthority`：基于 FMeta `GrantLease` + `ConditionalWrite` fencing epoch 实现高可用主备选主与根 Blob 目录。
-  - `FHAAuthority` (`-tags="fstore fha"`)：直接封装 FStore 原生 5 副本 `fha.Group` + `fha.WorkerPool` 实现无盘 Paxos 选主与 `ReadTerm` 强一致读租约保护。
-- **高吞吐分组提交状态机引擎 (`pkg/rsm`)**：
-  - 微批合组（Group Commit）、`request_id` 幂等去重、自动分段滚动（Segment Rollover）、不可变快照（Checkpoint）与旧段物理 GC、冷启动崩溃精确回放恢复。
+| 文档 | 内容说明（概要 + 详细） |
+| :--- | :--- |
+| [doc/README.md](doc/README.md) | 项目概要总览、模块地图与文档导航 |
+| [doc/architecture.md](doc/architecture.md) | 存算分离总体架构、RSM2 二进制帧协议、Group Commit 流水线、Checkpoint/GC 与故障恢复详细设计 |
+| [doc/features.md](doc/features.md) | 特性总览矩阵、双后端抽象、KV/FHA 双模 Authority、冷热分层与有界去重详细说明 |
+| [doc/testing.md](doc/testing.md) | UT / CI 流水线 / 准入测试门禁 / 端到端 / `FaultBackend` 故障注入与真实 9 节点 FStore 联调手册 |
+| [doc/performance.md](doc/performance.md) | 性能基线、瓶颈根因剖析与优化前后实测对比（并发提交 **33.7×** 提速、读租约 **0 RPC**） |
+| [doc/usage.md](doc/usage.md) | 快速上手、完整 Go SDK 接口参考、Linux CGO/FStore 编译部署与排障指南 |
 
-## 快速验证
+## 快速开始
 
 ```bash
-# 纯 Go 内存后端 + 竞态检测
-go test -race -v ./...
+# 运行完整本地 CI 流水线（go vet + UT + E2E + Fault + Acceptance Gate + Bench）
+make pipeline
 
-# Linux 真实 FStore + FHA 编译与测试
-CGO_ENABLED=1 go test -race -tags="fstore fha" -v ./...
+# Linux 真实 FStore + 5 副本 FHA 联调
+CGO_ENABLED=1 make test-fstore
 ```

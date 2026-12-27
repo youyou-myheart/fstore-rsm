@@ -203,7 +203,7 @@ func decodeBody(p []byte) (Frame, error) {
 		if off+payLen > len(p) {
 			return Frame{}, ErrCorrupt
 		}
-		payload := append([]byte(nil), p[off:off+payLen]...)
+		payload := p[off : off+payLen]
 		off += payLen
 		f.Commands[i] = Command{LSN: lsn, RequestID: rid, Payload: payload}
 	}

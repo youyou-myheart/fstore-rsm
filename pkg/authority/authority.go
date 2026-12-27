@@ -62,13 +62,14 @@ type KVAuthority struct {
 	leaseTTL  time.Duration
 	reqSeq    atomic.Uint64
 
-	mu       sync.RWMutex
-	leader   bool
-	term     uint64
-	lease    *storage.Lease
-	rawRoot  []byte
-	stopCh   chan struct{}
-	closed   bool
+	mu           sync.RWMutex
+	leader       bool
+	term         uint64
+	lease        *storage.Lease
+	leaseUntilNS atomic.Int64 // local monotonic-safe lease deadline (unix ns) with safety margin
+	rawRoot      []byte
+	stopCh       chan struct{}
+	closed       bool
 }
 
 type KVOptions struct {
@@ -186,6 +187,7 @@ func (a *KVAuthority) Campaign(ctx context.Context) (uint64, error) {
 		lcopy := lease
 		a.lease = &lcopy
 		a.rawRoot = nextRaw
+		a.refreshLocalLeaseWindow(a.leaseTTL)
 		stop := make(chan struct{})
 		a.stopCh = stop
 		a.mu.Unlock()
@@ -195,6 +197,15 @@ func (a *KVAuthority) Campaign(ctx context.Context) (uint64, error) {
 	}
 	_ = a.backend.RevokeLease(ctx, lease)
 	return 0, storage.ErrConflict
+}
+
+func (a *KVAuthority) refreshLocalLeaseWindow(ttl time.Duration) {
+	// Keep a 25% safety margin before lease expiry (mirrors FStore FHA read-lease model).
+	safe := ttl * 3 / 4
+	if safe < 50*time.Millisecond {
+		safe = 50 * time.Millisecond
+	}
+	a.leaseUntilNS.Store(time.Now().Add(safe).UnixNano())
 }
 
 func (a *KVAuthority) keepAliveLoop(stop <-chan struct{}, l storage.Lease) {
@@ -210,10 +221,12 @@ func (a *KVAuthority) keepAliveLoop(stop <-chan struct{}, l storage.Lease) {
 		case <-stop:
 			return
 		case <-ticker.C:
+			sentAt := time.Now()
 			ctx, cancel := context.WithTimeout(context.Background(), interval)
 			updated, err := a.backend.KeepAlive(ctx, cur)
 			cancel()
 			if err != nil {
+				a.leaseUntilNS.Store(0)
 				a.mu.Lock()
 				if a.lease != nil && a.lease.ID == cur.ID {
 					a.leader = false
@@ -226,6 +239,11 @@ func (a *KVAuthority) keepAliveLoop(stop <-chan struct{}, l storage.Lease) {
 			if a.lease != nil && a.lease.ID == cur.ID {
 				cp := cur
 				a.lease = &cp
+				safe := a.leaseTTL * 3 / 4
+				if safe < 50*time.Millisecond {
+					safe = 50 * time.Millisecond
+				}
+				a.leaseUntilNS.Store(sentAt.Add(safe).UnixNano())
 			}
 			a.mu.Unlock()
 		}
@@ -233,6 +251,7 @@ func (a *KVAuthority) keepAliveLoop(stop <-chan struct{}, l storage.Lease) {
 }
 
 func (a *KVAuthority) StepDown(ctx context.Context) error {
+	a.leaseUntilNS.Store(0)
 	a.mu.Lock()
 	a.leader = false
 	if a.stopCh != nil {
@@ -253,7 +272,7 @@ func (a *KVAuthority) Status(_ context.Context) Status {
 	defer a.mu.RUnlock()
 	return Status{
 		Leader:   a.leader,
-		Readable: a.leader && a.lease != nil,
+		Readable: a.leader && a.lease != nil && time.Now().UnixNano() < a.leaseUntilNS.Load(),
 		Term:     a.term,
 		OwnerID:  a.ownerID,
 		Address:  a.address,
@@ -272,12 +291,23 @@ func (a *KVAuthority) VerifyLease(ctx context.Context, expectedTerm uint64) erro
 	if expectedTerm != 0 && term != expectedTerm {
 		return ErrStaleTerm
 	}
+	// Fast path: within locally confirmed lease safety window -> 0 network RPCs!
+	if time.Now().UnixNano() < a.leaseUntilNS.Load() {
+		return nil
+	}
+	sentAt := time.Now()
 	if _, err := a.backend.KeepAlive(ctx, *l); err != nil {
+		a.leaseUntilNS.Store(0)
 		a.mu.Lock()
 		a.leader = false
 		a.mu.Unlock()
 		return ErrNotLeader
 	}
+	safe := a.leaseTTL * 3 / 4
+	if safe < 50*time.Millisecond {
+		safe = 50 * time.Millisecond
+	}
+	a.leaseUntilNS.Store(sentAt.Add(safe).UnixNano())
 	return nil
 }
 
