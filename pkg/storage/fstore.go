@@ -173,15 +173,22 @@ func (g *fstoreGroup) ConditionalWrite(ctx context.Context, requestID string, co
 }
 
 func (g *fstoreGroup) Scan(ctx context.Context, opts ScanOptions) ([]KVEntry, error) {
+	pageLimit := opts.Limit
+	if pageLimit == 0 || pageLimit > 1024 {
+		pageLimit = 1024
+	}
 	rows, err := g.g.ScanAll(ctx, fsdk.ScanOptions{
 		Prefix:  opts.Prefix,
 		Start:   opts.Start,
 		End:     opts.End,
-		Limit:   opts.Limit,
+		Limit:   pageLimit,
 		Reverse: opts.Reverse,
 	})
 	if err != nil {
 		return nil, err
+	}
+	if opts.Limit > 0 && len(rows) > int(opts.Limit) {
+		rows = rows[:opts.Limit]
 	}
 	out := make([]KVEntry, len(rows))
 	for i, r := range rows {
